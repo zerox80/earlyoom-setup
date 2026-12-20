@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-earlyoom_setup.py – richtet earlyoom EINMAL sauber ein.
+earlyoom_setup.py – richtet earlyoom EINMAL sauber ein (plus zram-Swap).
 
 Danach läuft earlyoom als System-Dienst im Hintergrund und startet bei jedem
 Boot automatisch. Du musst nie wieder etwas öffnen oder starten.
+Dazu kommt zram: komprimierter Swap im RAM, damit earlyoom seltener eingreifen muss.
 
   python3 earlyoom_setup.py             einrichten (fragt per sudo nach dem Passwort)
   python3 earlyoom_setup.py --dry-run   nur zeigen, was passieren würde
@@ -44,6 +45,25 @@ OPENRC_CONF = "/etc/conf.d/earlyoom"
 OPENRC_PIDFILE = "/run/earlyoom.pid"
 INSTALL_COPY = "/usr/local/bin/earlyoom-setup"
 OOMD_UNITS = ("systemd-oomd.socket", "systemd-oomd.service")
+MARKER = "# Verwaltet von earlyoom_setup.py"
+
+# zram: komprimierter Swap im RAM, eingerichtet über systemds zram-generator
+ZRAM_CONF = "/etc/systemd/zram-generator.conf"
+ZRAM_VENDOR_CONFS = ("/usr/lib/systemd/zram-generator.conf", "/usr/local/lib/systemd/zram-generator.conf",
+                     "/run/systemd/zram-generator.conf")
+ZRAM_GENERATORS = ("/usr/lib/systemd/system-generators/zram-generator",
+                   "/lib/systemd/system-generators/zram-generator")
+ZRAM_DEV = "zram0"
+ZRAM_SWAP_UNIT = "dev-zram0.swap"
+ZRAM_SETUP_UNIT = "systemd-zram-setup@zram0.service"
+ZRAM_DEFAULT_PCT = 100  # zram-Größe in % vom RAM; wird bei jedem Boot neu ausgerechnet
+SYSCTL_FILE = "/etc/sysctl.d/zz-earlyoom-setup-zram.conf"  # "zz-" → wird als Letztes geladen
+# Für Swap im RAM üblich (ArchWiki, Pop!_OS): Auslagern ist billig → lieber packen als
+# Dateicache verwerfen, und beim Zurückholen keine Nachbarseiten mitlesen.
+ZRAM_SYSCTL = {"vm.swappiness": "180", "vm.page-cluster": "0",
+               "vm.watermark_boost_factor": "0", "vm.watermark_scale_factor": "125"}
+ZSWAP_PARAM = "/sys/module/zswap/parameters/enabled"
+ZSWAP_TMPFILES = "/etc/tmpfiles.d/earlyoom-setup-zswap.conf"
 
 # earlyoom vergleicht die Regex mit /proc/<pid>/comm – das ist auf 15 Zeichen
 # gekürzt, deshalb z.B. "Isolated Web Co" (Firefox-Tabs) oder "gnome-session-b".
@@ -59,11 +79,12 @@ DEFAULT_AVOID = (
 )
 
 PKG_MANAGERS = [
-    ("emerge", ["emerge", "--noreplace", "--quiet-build", "sys-apps/earlyoom"]),
-    ("apt-get", ["apt-get", "install", "-y", "earlyoom"]),
-    ("dnf", ["dnf", "install", "-y", "earlyoom"]),
-    ("pacman", ["pacman", "-S", "--needed", "--noconfirm", "earlyoom"]),
-    ("zypper", ["zypper", "--non-interactive", "install", "earlyoom"]),
+    ("emerge", ["emerge", "--noreplace", "--quiet-build"],
+     {"earlyoom": "sys-apps/earlyoom", "zram": "sys-apps/zram-generator"}),
+    ("apt-get", ["apt-get", "install", "-y"], {"earlyoom": "earlyoom", "zram": "systemd-zram-generator"}),
+    ("dnf", ["dnf", "install", "-y"], {"earlyoom": "earlyoom", "zram": "zram-generator"}),
+    ("pacman", ["pacman", "-S", "--needed", "--noconfirm"], {"earlyoom": "earlyoom", "zram": "zram-generator"}),
+    ("zypper", ["zypper", "--non-interactive", "install"], {"earlyoom": "earlyoom", "zram": "zram-generator"}),
 ]
 
 # ───────────────────────────── Ausgabe ──────────────────────────────
@@ -120,6 +141,7 @@ def read_file(path: str) -> str | None:
 
 
 def write_file(path: str, text: str, mode: int = 0o644) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)  # z.B. /etc/sysctl.d fehlt auf manchen Systemen
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         f.write(text)
@@ -150,6 +172,11 @@ def load_state() -> dict | None:
 def save_state(state: dict) -> None:
     os.makedirs(STATE_DIR, exist_ok=True)
     write_file(state_file(), json.dumps(state, indent=2) + "\n", 0o600)
+
+
+def new_state(init: str) -> dict:
+    return {"version": 1, "init": init, "created": dt.datetime.now().isoformat(timespec="seconds"),
+            "moved_dropins": [], "oomd": None, "openrc_conf": None, "earlyoom_before": None, "zram": None}
 
 
 def fmt_pct(x: float) -> str:
@@ -222,18 +249,25 @@ def earlyoom_version(binary: str) -> str:
     return lines[0] if lines else "earlyoom (Version unbekannt)"
 
 
-def install_earlyoom(init: str) -> str:
-    for tool, cmd in PKG_MANAGERS:
+def install_pkg(what: str) -> None:
+    for tool, cmd, names in PKG_MANAGERS:
         if shutil.which(tool):
-            info(f"earlyoom fehlt – installiere: {shlex.join(cmd)}")
-            if subprocess.run(cmd).returncode != 0:
-                raise SetupError("Installation von earlyoom fehlgeschlagen.")
-            binary = shutil.which("earlyoom")
-            if binary:
-                if init == "systemd":
-                    run([*SYSTEMCTL, "daemon-reload"], check=False)
-                return binary
-    raise SetupError("Konnte earlyoom nicht installieren – bitte mit dem Paketmanager nachinstallieren.")
+            full = [*cmd, names[what]]
+            info(f"{names[what]} fehlt – installiere: {shlex.join(full)}")
+            if subprocess.run(full).returncode != 0:
+                raise SetupError(f"Installation von {names[what]} fehlgeschlagen.")
+            return
+    raise SetupError(f"Kein bekannter Paketmanager gefunden – bitte {what} von Hand installieren.")
+
+
+def install_earlyoom(init: str) -> str:
+    install_pkg("earlyoom")
+    binary = shutil.which("earlyoom")
+    if not binary:
+        raise SetupError("Konnte earlyoom nicht installieren – bitte mit dem Paketmanager nachinstallieren.")
+    if init == "systemd":
+        run([*SYSTEMCTL, "daemon-reload"], check=False)
+    return binary
 
 
 def compute_thresholds(a: argparse.Namespace, mem_total: int) -> dict[str, float]:
@@ -443,10 +477,287 @@ def restore_oomd(before: dict) -> None:
             run([*SYSTEMCTL, "start", u], check=False)
 
 
+# ─────────────────────────────── zram ───────────────────────────────
+
+def swap_entries() -> list[dict]:
+    """Aktive Swaps aus /proc/swaps (Größen in Byte)."""
+    found = []
+    for line in (read_file("/proc/swaps") or "").splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 4:
+            found.append({"dev": f[0], "size": int(f[2]) * 1024, "used": int(f[3]) * 1024})
+    return found
+
+
+def zram_swaps() -> list[dict]:
+    return [s for s in swap_entries() if s["dev"].startswith("/dev/zram")]
+
+
+def zram0_active() -> bool:
+    return any(s["dev"] == f"/dev/{ZRAM_DEV}" for s in zram_swaps())
+
+
+def disk_swap_active() -> bool:
+    return any(not s["dev"].startswith("/dev/zram") for s in swap_entries())
+
+
+def zram_generator_installed() -> bool:
+    return any(os.path.exists(p) for p in ZRAM_GENERATORS)
+
+
+def kernel_has_zram() -> bool:
+    if os.path.exists("/sys/module/zram") or os.path.exists("/sys/class/zram-control"):
+        return True
+    try:
+        return subprocess.run(["modprobe", "-n", "-q", "zram"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def modprobe_zram() -> None:
+    try:
+        subprocess.run(["modprobe", "zram"], capture_output=True)
+    except OSError:
+        pass
+
+
+def zram_size(mem_total: int, pct: float) -> int:
+    return int(mem_total * pct / 100)
+
+
+def zram_used(dev: str = f"/dev/{ZRAM_DEV}") -> int:
+    """Wie viel (ungepackt) gerade in diesem zram liegt."""
+    return next((s["used"] for s in zram_swaps() if s["dev"] == dev), 0)
+
+
+def zram_algorithms(dev: str = ZRAM_DEV) -> list[str]:
+    """Was der Kernel zum Packen anbietet; das aktive steht in [eckigen Klammern]."""
+    return (read_file(f"/sys/block/{dev}/comp_algorithm") or "").split()
+
+
+def pick_algorithm() -> str | None:
+    have = [x.strip("[]") for x in zram_algorithms()]
+    return next((alg for alg in ("zstd", "lz4", "lzo-rle") if alg in have), None)
+
+
+def zram_plan(a: argparse.Namespace, init: str) -> tuple[str, str]:
+    """('setup' | 'ours' | 'skip', Grund fürs Überspringen)"""
+    if a.no_zram:
+        return "skip", "wird nicht angefasst (--no-zram)"
+    if init != "systemd":
+        return "skip", "unter OpenRC nicht automatisch (dafür gibt es z.B. sys-block/zram-init)"
+    conf = read_file(ZRAM_CONF)
+    if conf is not None:
+        if conf.startswith(MARKER):
+            return "ours", ""
+        return "skip", f"{ZRAM_CONF} gibt es schon (nicht von diesem Skript) – bleibt, wie es ist"
+    if zram_swaps():
+        return "skip", "läuft schon (nicht von diesem Skript) – bleibt, wie es ist"
+    vendor = next((p for p in ZRAM_VENDOR_CONFS if os.path.exists(p)), None)
+    if vendor:
+        return "skip", f"ist über {vendor} schon vorgesehen – bleibt, wie es ist"
+    if not kernel_has_zram():
+        return "skip", "der Kernel kann kein zram – übersprungen"
+    return "setup", ""
+
+
+def render_zram_conf(alg: str | None, pct: float) -> str:
+    alg_line = f"compression-algorithm = {alg}\n" if alg else ""
+    size = "ram" if pct == 100 else f"ram * {fmt_pct(pct)} / 100"
+    return f"""\
+{MARKER} – nicht von Hand ändern, sondern Skript neu ausführen.
+# Rückgängig machen: sudo earlyoom-setup --revert
+#
+# Komprimierter Swap im RAM: Was gerade nicht gebraucht wird, wird gepackt
+# (meist auf ein Drittel), bevor earlyoom Programme beenden muss.
+
+[{ZRAM_DEV}]
+# {fmt_pct(pct)} % vom RAM – wird bei jedem Boot neu ausgerechnet, passt also auf jeden Rechner.
+# Das ist nur die Obergrenze: zram braucht nur so viel RAM, wie gerade gepackt drinliegt.
+zram-size = {size}
+{alg_line}swap-priority = 100
+"""
+
+
+def render_sysctl() -> str:
+    lines = "".join(f"{k} = {v}\n" for k, v in ZRAM_SYSCTL.items())
+    return f"""\
+{MARKER} – gehört zum zram-Swap.
+# Rückgängig machen: sudo earlyoom-setup --revert
+#
+# Swap im RAM ist billig: lieber Ungenutztes packen als Dateicache verwerfen,
+# und beim Zurückholen keine Nachbarseiten mitlesen (bringt nur bei Festplatten was).
+{lines}"""
+
+
+def sysctl_path(key: str) -> str:
+    return "/proc/sys/" + key.replace(".", "/")
+
+
+def sysctl_get(key: str) -> str | None:
+    return (read_file(sysctl_path(key)) or "").strip() or None
+
+
+def write_sys(path: str, val: str) -> None:
+    """Wert in /proc/sys bzw. /sys schreiben (kein atomares Ersetzen möglich)."""
+    with open(path, "w") as f:
+        f.write(val)
+
+
+def sysctl_set(key: str, val: str) -> None:
+    write_sys(sysctl_path(key), val)
+
+
+def restore_sysctl(before: dict) -> None:
+    for k, v in before.items():
+        if v is not None:
+            try:
+                sysctl_set(k, v)
+            except OSError as e:
+                warn(f"Konnte {k} nicht zurücksetzen: {e}")
+
+
+def stop_zram() -> bool:
+    """swapoff + zram-Gerät zurücksetzen. Klappt nicht, wenn der RAM zu voll ist."""
+    run([*SYSTEMCTL, "stop", ZRAM_SWAP_UNIT, ZRAM_SETUP_UNIT], check=False)
+    return not zram0_active()
+
+
+def wait_for_zram(timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if zram0_active():
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def apply_zram(mem_total: int, pct: float) -> None:
+    """Richtet zram ein. Geht etwas schief, wird nur der zram-Teil zurückgedreht
+    und earlyoom trotzdem eingerichtet – earlyoom ist das Wichtigere."""
+    state = load_state() or new_state("systemd")
+    z = state.get("zram") or {}
+    undo: list = []
+    try:
+        if not zram_generator_installed():
+            install_pkg("zram")
+            if not zram_generator_installed():
+                raise SetupError("zram-generator ist nach der Installation nicht zu finden.")
+            z["installed_pkg"] = True
+        modprobe_zram()
+        alg = pick_algorithm()
+
+        was_active = zram0_active()
+        # beim Rollback als Letztes: altes zram wieder starten, falls es dieser Lauf gestoppt hat
+        undo.append(lambda: was_active and not zram0_active() and run([*SYSTEMCTL, "start", ZRAM_SWAP_UNIT], check=False))
+        undo.append(lambda: run([*SYSTEMCTL, "daemon-reload"], check=False))
+        old = read_file(ZRAM_CONF)
+        new = render_zram_conf(alg, pct)
+        if old != new:
+            write_file(ZRAM_CONF, new)
+            undo.append(lambda: write_file(ZRAM_CONF, old) if old is not None else remove(ZRAM_CONF))
+            ok(f"Konfiguration geschrieben: {ZRAM_CONF}")
+        run([*SYSTEMCTL, "daemon-reload"])
+
+        restart = False
+        if was_active and old != new:
+            # Neue Größe geht nur mit swapoff → alles kommt kurz zurück in den RAM. Nur, wenn genug Platz ist.
+            if zram_used() < read_meminfo()["MemAvailable"] / 2:
+                info("zram-Einstellung geändert – starte zram mit der neuen Einstellung neu …")
+                if not stop_zram():
+                    raise SetupError("Konnte das laufende zram nicht stoppen.")
+                restart = True
+            else:
+                warn("zram ist gerade gut gefüllt – die neue Einstellung greift nach dem nächsten Neustart.")
+        if was_active and not restart:
+            if old == new:
+                ok("zram läuft schon.")
+        else:
+            undo.append(stop_zram)
+            run([*SYSTEMCTL, "start", ZRAM_SWAP_UNIT])
+            if not wait_for_zram():
+                raise SetupError(f"zram ist nicht als Swap aktiv geworden ({ZRAM_SWAP_UNIT}).")
+            ok(f"zram läuft: {fmt_size(zram_size(mem_total, pct))} komprimierter Swap ({fmt_pct(pct)} % vom RAM)"
+               f", {alg or 'Standard-Algorithmus des Kernels'}, startet bei jedem Boot mit.")
+
+        if disk_swap_active():
+            info("Es gibt zusätzlich Swap auf der Platte – die Swap-Einstellungen des Kernels bleiben, wie sie sind.")
+        else:
+            before = {k: sysctl_get(k) for k in ZRAM_SYSCTL}
+            old_sysctl = read_file(SYSCTL_FILE)
+            write_file(SYSCTL_FILE, render_sysctl())
+            undo.append(lambda: write_file(SYSCTL_FILE, old_sysctl) if old_sysctl is not None else remove(SYSCTL_FILE))
+            undo.append(lambda: restore_sysctl(before))
+            for k, v in ZRAM_SYSCTL.items():
+                sysctl_set(k, v)
+            z.setdefault("sysctl_before", before)  # beim zweiten Lauf den Ursprungszustand behalten
+            ok("Kernel auf Swap im RAM eingestellt: " + ", ".join(f"{k.split('.')[1]}={v}" for k, v in ZRAM_SYSCTL.items()))
+
+        if (read_file(ZSWAP_PARAM) or "").strip() == "Y":
+            write_file(ZSWAP_TMPFILES, f"{MARKER}\nw {ZSWAP_PARAM} - - - - N\n")
+            undo.append(lambda: remove(ZSWAP_TMPFILES))
+            write_sys(ZSWAP_PARAM, "N")
+            undo.append(lambda: write_sys(ZSWAP_PARAM, "Y"))
+            z["zswap_disabled"] = True
+            ok("zswap abgeschaltet (zusammen mit zram würde doppelt gepackt).")
+
+        z["conf"] = ZRAM_CONF
+        state["zram"] = z
+        save_state(state)
+    except BaseException as e:
+        rollback(undo, "den zram-Teil")
+        if not isinstance(e, Exception):
+            raise
+        warn(f"zram konnte nicht eingerichtet werden, mache ohne weiter: {e}")
+
+
+def revert_zram(z: dict) -> None:
+    conf = read_file(ZRAM_CONF)
+    if conf is not None and conf.startswith(MARKER):
+        if stop_zram():
+            ok("zram abgeschaltet.")
+        else:
+            warn("zram ließ sich gerade nicht abschalten (zu wenig freier RAM?) – ist nach dem nächsten Neustart weg.")
+        remove(ZRAM_CONF)
+        ok(f"Entfernt: {ZRAM_CONF}")
+        run([*SYSTEMCTL, "daemon-reload"], check=False)
+    if os.path.exists(SYSCTL_FILE):
+        remove(SYSCTL_FILE)
+        ok(f"Entfernt: {SYSCTL_FILE}")
+    if z.get("sysctl_before"):
+        restore_sysctl(z["sysctl_before"])
+        ok("Swap-Einstellungen des Kernels wiederhergestellt.")
+    if z.get("zswap_disabled"):
+        remove(ZSWAP_TMPFILES)
+        try:
+            write_sys(ZSWAP_PARAM, "Y")
+            ok("zswap wieder an.")
+        except OSError as e:
+            warn(f"Konnte zswap nicht wieder anschalten: {e}")
+    if z.get("installed_pkg"):
+        info("Das Paket zram-generator bleibt installiert – ohne Konfiguration macht es nichts.")
+
+
+def zram_status_lines() -> list[str]:
+    lines = []
+    for s in zram_swaps():
+        dev = s["dev"].rsplit("/", 1)[1]
+        alg = next((x.strip("[]") for x in zram_algorithms(dev) if x.startswith("[")), "?")
+        line = f"zram (komprimierter Swap): {fmt_size(s['size'])}, {alg}"
+        mm = (read_file(f"/sys/block/{dev}/mm_stat") or "").split()
+        if len(mm) >= 3 and int(mm[0]) >= 64 * 1024 ** 2:  # darunter überwiegt zrams Verwaltungsaufwand
+            orig, used = int(mm[0]), int(mm[2])
+            line += f" · {fmt_size(orig)} ausgelagert, braucht {fmt_size(used)} RAM ({orig / max(used, 1):.1f}× gepackt)"
+        else:
+            line += " · noch (fast) nichts ausgelagert"
+        lines.append(line)
+    return lines or ["zram (komprimierter Swap): aus"]
+
+
 # ─────────────────────────── Einrichten ─────────────────────────────
 
-def rollback(undo: list) -> None:
-    warn("Fehler – mache alle Änderungen dieses Laufs rückgängig …")
+def rollback(undo: list, what: str = "alle Änderungen dieses Laufs") -> None:
+    warn(f"Fehler – mache {what} rückgängig …")
     for fn in reversed(undo):
         try:
             fn()
@@ -455,8 +766,8 @@ def rollback(undo: list) -> None:
 
 
 def apply_systemd(a, binary, args, mem_total, swap_total) -> dict:
-    state = load_state() or {"version": 1, "init": "systemd", "created": dt.datetime.now().isoformat(timespec="seconds"),
-                             "moved_dropins": [], "oomd": None, "earlyoom_before": None}
+    state = load_state() or new_state("systemd")
+    state.setdefault("moved_dropins", [])
     was = unit_state(UNIT)
     if state.get("earlyoom_before") is None:
         state["earlyoom_before"] = was
@@ -515,8 +826,7 @@ def apply_systemd(a, binary, args, mem_total, swap_total) -> dict:
 
 def apply_openrc(a, binary, args, mem_total, swap_total) -> dict:
     conf = os.path.realpath(OPENRC_CONF)
-    state = load_state() or {"version": 1, "init": "openrc", "created": dt.datetime.now().isoformat(timespec="seconds"),
-                             "openrc_conf": None, "earlyoom_before": None}
+    state = load_state() or new_state("openrc")
     was_enabled = run(["rc-update", "show", "default"], check=False).stdout
     was = {"enabled": "enabled" if re.search(r"^\s*earlyoom\s*\|", was_enabled, re.M) else "disabled",
            "active": "active" if run(["rc-service", "earlyoom", "status"], check=False).returncode == 0 else "inactive"}
@@ -569,20 +879,37 @@ def install_copy(state: dict) -> None:
     save_state(state)
 
 
-def print_plan(binary, version, mem, th, args, init) -> None:
+def print_plan(binary, version, mem, th, args, init, zram) -> None:
     total, swap = mem["MemTotal"], mem["SwapTotal"]
     head("System")
     print(f"  RAM {fmt_size(total)} · Swap {fmt_size(swap) if swap else 'keiner'} · Init: {init} · {version}")
     print(f"  Gerade verfügbar: {fmt_size(mem['MemAvailable'])} ({mem['MemAvailable'] * 100 / total:.0f} %)")
+
+    head("zram (komprimierter Swap im RAM)")
+    if zram["mode"] == "setup":
+        alg = zram["alg"] or "zstd, falls der Kernel es kann"
+        print(f"  Wird eingerichtet: {fmt_pct(zram['pct'])} % vom RAM → hier {fmt_size(zram['size'])}, Algorithmus {alg}")
+        print("  Die Größe wird bei jedem Boot neu ausgerechnet – steckt die Platte in einem anderen")
+        print("  Rechner, passt sie sich von selbst an.")
+        print("  Was gerade nicht gebraucht wird, wird gepackt (meist auf ein Drittel) – erst wenn")
+        print("  auch das voll ist, muss earlyoom ein Programm beenden.")
+        if not disk_swap_active():
+            print("  Kernel dazu passend: " + ", ".join(f"{k.split('.')[1]}={v}" for k, v in ZRAM_SYSCTL.items()))
+    elif zram["mode"] == "ours":
+        print(f"  Schon von diesem Skript eingerichtet – wird aufgefrischt ({fmt_pct(zram['pct'])} % vom RAM"
+              f" → hier {fmt_size(zram['size'])}).")
+    else:
+        print(f"  {zram['reason']}")
 
     head("So greift earlyoom ein")
     print(f"  Verfügbarer RAM unter {fmt_pct(th['term']):>5} % ({fmt_size(total * th['term'] / 100)})"
           f"  → SIGTERM: der größte Speicherfresser wird sauber beendet")
     print(f"  Verfügbarer RAM unter {fmt_pct(th['kill']):>5} % ({fmt_size(total * th['kill'] / 100)})"
           f"  → SIGKILL: falls er nicht reagiert, wird er hart beendet")
-    if swap:
+    swap_after = swap + (zram["size"] if zram["mode"] == "setup" else 0)
+    if swap_after:
         print(f"  … jeweils nur, wenn gleichzeitig der freie Swap unter {fmt_pct(th['sterm'])} % "
-              f"({fmt_size(swap * th['sterm'] / 100)}) bzw. {fmt_pct(th['skill'])} % liegt.")
+              f"({fmt_size(swap_after * th['sterm'] / 100)}) bzw. {fmt_pct(th['skill'])} % liegt.")
     else:
         print("  Kein Swap vorhanden → es zählt nur der RAM.")
 
@@ -615,9 +942,14 @@ def cmd_setup(a: argparse.Namespace) -> int:
     version = earlyoom_version(binary)
 
     mem = read_meminfo()
+    zmode, zreason = zram_plan(a, init)
+    if zmode == "setup" and not a.dry_run:
+        modprobe_zram()  # nur damit sich ablesen lässt, welche Algorithmen der Kernel kann
+    zram = {"mode": zmode, "reason": zreason, "pct": a.zram, "size": zram_size(mem["MemTotal"], a.zram),
+            "alg": pick_algorithm()}
     th = compute_thresholds(a, mem["MemTotal"])
     args = build_args(th, a, init)
-    print_plan(binary, version, mem, th, args, init)
+    print_plan(binary, version, mem, th, args, init, zram)
 
     if os.path.exists(binary):
         head("Selbsttest (earlyoom --dryrun)")
@@ -628,6 +960,18 @@ def cmd_setup(a: argparse.Namespace) -> int:
 
     if a.dry_run:
         head("Würde jetzt (--dry-run, nichts wird geändert):")
+        if zmode == "setup":
+            if not zram_generator_installed():
+                print("  • zram-generator per Paketmanager installieren")
+            print(f"  • schreiben: {ZRAM_CONF}")
+            print("    " + render_zram_conf(zram["alg"] or "zstd", a.zram).replace("\n", "\n    ").rstrip())
+            print(f"  • systemctl start {ZRAM_SWAP_UNIT}, prüfen, ob zram als Swap läuft")
+            if not disk_swap_active():
+                print(f"  • schreiben + sofort setzen: {SYSCTL_FILE}")
+            if (read_file(ZSWAP_PARAM) or "").strip() == "Y":
+                print(f"  • zswap abschalten ({ZSWAP_TMPFILES})")
+        elif zmode == "ours":
+            print(f"  • {ZRAM_CONF} auffrischen, bei geänderter Größe zram neu starten")
         if init == "systemd":
             for p in conflicting_dropins():
                 print(f"  • alte Einstellung beiseitelegen: {p} → {p}{DISABLED_SUFFIX}")
@@ -644,12 +988,17 @@ def cmd_setup(a: argparse.Namespace) -> int:
         return 0
 
     head("Einrichten")
+    if zmode in ("setup", "ours"):
+        apply_zram(mem["MemTotal"], a.zram)
+        mem = read_meminfo()  # jetzt mit zram-Swap
     apply = apply_systemd if init == "systemd" else apply_openrc
     state = apply(a, binary, args, mem["MemTotal"], mem["SwapTotal"])
     install_copy(state)
 
     head("Fertig ✓")
     print("  earlyoom läuft jetzt im Hintergrund und startet bei jedem Boot von selbst.")
+    if zram0_active() and (read_file(ZRAM_CONF) or "").startswith(MARKER):
+        print("  zram läuft auch und startet ebenfalls bei jedem Boot.")
     print("  Du musst nichts weiter tun.\n")
     print("  Status:      earlyoom-setup --status")
     print("  Live-Log:    journalctl -u earlyoom -f" if init == "systemd" else "  Status:      rc-service earlyoom status")
@@ -666,9 +1015,13 @@ def cmd_revert() -> int:
         ok("Nichts rückgängig zu machen – dieses Skript hat (noch) nichts eingerichtet.")
         return 0
     head("Mache alles rückgängig")
-    before = state.get("earlyoom_before") or {}
+    if state.get("zram"):  # zuerst, solange earlyoom noch aufpasst (swapoff holt alles zurück in den RAM)
+        revert_zram(state["zram"])
+    before = state.get("earlyoom_before")
 
-    if state.get("init") == "openrc":
+    if before is None:
+        pass  # earlyoom-Teil wurde nie fertig eingerichtet (z.B. nur zram) → earlyoom bleibt, wie es ist
+    elif state.get("init") == "openrc":
         oc = state.get("openrc_conf") or {}
         if oc.get("path"):
             if oc.get("backup") and os.path.exists(oc["backup"]):
@@ -693,7 +1046,8 @@ def cmd_revert() -> int:
         if before.get("enabled") not in ("enabled", None):
             run([*SYSTEMCTL, "disable", UNIT], check=False)
         run([*SYSTEMCTL, "restart" if before.get("active") == "active" else "stop", UNIT], check=False)
-    ok("earlyoom läuft wieder wie vorher" if before.get("active") == "active" else "earlyoom gestoppt (war vorher aus)")
+    if before is not None:
+        ok("earlyoom läuft wieder wie vorher" if before.get("active") == "active" else "earlyoom gestoppt (war vorher aus)")
 
     remove(state_file())
     for p in glob.glob(os.path.join(STATE_DIR, "*")):
@@ -742,9 +1096,15 @@ def cmd_status() -> int:
             limit = mem["MemTotal"] * term / 100
             print(f"  Eingriff unter {fmt_size(limit)} verfügbar – gerade verfügbar: "
                   f"{fmt_size(mem['MemAvailable'])} (noch {fmt_size(max(0, mem['MemAvailable'] - limit))} Luft)")
+        s = opt_value(argv, "-s")
+        if s and mem["SwapTotal"]:
+            print(f"  … und erst, wenn auch der Swap unter {fmt_size(mem['SwapTotal'] * float(s.split(',')[0]) / 100)}"
+                  f" frei hat – gerade frei: {fmt_size(mem['SwapFree'])} von {fmt_size(mem['SwapTotal'])}")
     if init == "systemd" and oomd_installed():
         o = unit_state("systemd-oomd.service")
         print(f"  systemd-oomd: {o['active']} / {o['enabled']}")
+    for line in zram_status_lines():
+        print(f"  {line}")
     if init == "systemd":
         lines = journal_lines(200)
         reports = [ln for ln in lines if ln.startswith("mem avail")]
@@ -758,6 +1118,13 @@ def cmd_status() -> int:
 
 # ────────────────────────────── main ────────────────────────────────
 
+def zram_pct(s: str) -> float:
+    v = float(s)
+    if not 10 <= v <= 200:
+        raise argparse.ArgumentTypeError("muss zwischen 10 und 200 liegen")
+    return v
+
+
 def pct(s: str) -> float:
     v = float(s)
     if not 0 < v <= 50:
@@ -769,7 +1136,7 @@ def main() -> int:
     p = argparse.ArgumentParser(
         description="Richtet earlyoom einmalig ein – danach läuft es dauerhaft im Hintergrund.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Ohne Optionen: Standard-Setup mit 20 % Puffer.",
+        epilog="Ohne Optionen: Standard-Setup mit 20 % Puffer und zram.",
     )
     p.add_argument("--buffer", type=pct, default=20, metavar="PROZENT",
                    help="RAM-Puffer: unter so viel %% verfügbarem RAM greift earlyoom ein (Standard: 20)")
@@ -786,11 +1153,15 @@ def main() -> int:
     p.add_argument("--no-prefer", action="store_true", help="keine bevorzugten Prozesse")
     p.add_argument("--no-avoid", action="store_true", help="keine geschützten Prozesse")
     p.add_argument("--keep-oomd", action="store_true", help="systemd-oomd NICHT abschalten")
+    p.add_argument("--zram", type=zram_pct, default=ZRAM_DEFAULT_PCT, metavar="PROZENT",
+                   help=f"zram-Größe in %% vom RAM (Standard: {ZRAM_DEFAULT_PCT})")
+    p.add_argument("--no-zram", action="store_true", help="kein zram (komprimierten Swap im RAM) einrichten")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true", help="nur anzeigen, nichts ändern")
     g.add_argument("--status", action="store_true", help="prüfen, ob earlyoom richtig läuft")
     g.add_argument("--revert", action="store_true", help="alle Änderungen rückgängig machen")
     a = p.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)  # Reihenfolge stimmt auch mit "| tee log"
 
     try:
         if a.status:
