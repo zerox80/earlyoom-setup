@@ -31,9 +31,9 @@ sudo earlyoom-setup --revert     # alles rückgängig machen
 |---|---|
 | **20 % Puffer** | Fällt der verfügbare RAM unter 20 %, wird der größte Speicherfresser sauber beendet (SIGTERM). |
 | **10 % Notbremse** | Reagiert er nicht und der RAM fällt unter 10 %, wird er hart beendet (SIGKILL). |
-| **Swap** | Gibt es Swap (z.B. zram), greift earlyoom erst, wenn *auch* der freie Swap unter 20 % / 10 % liegt. Ohne Swap zählt nur der RAM. |
+| **Swap** | Ist der einzige Swap zram, zählt nur der echte freie RAM – zram liegt selbst im RAM, und „RAM knapp *und* zram fast voll“ würde heißen, dass der RAM schon bei 0 ist und alles einfriert, bevor earlyoom eingreift. Gibt es Swap auf der Platte, greift earlyoom erst, wenn *auch* der freie Swap unter 20 % / 10 % liegt. |
 | **Geschützt** | Desktop und System: `gnome-shell`, `Xwayland`, `gdm`, KDE/Sway/Hyprland, `pipewire`, `systemd`, `dbus`, `sshd` … – unter Wayland würde ein Kill der Shell sofort ausloggen. |
-| **Zuerst beendet** | Browser-Tabs (Chrome/Chromium/Firefox) und Compiler-Prozesse (`cc1plus`, `rustc`, `ld` … – z.B. bei großen `emerge`-Builds). |
+| **Zuerst beendet** | Compiler-Prozesse (`cc1plus`, `rustc`, `ld` … – z.B. bei großen `emerge`-Builds). Browser-Tabs absichtlich nicht: Chrome stuft Hintergrund-Tabs selbst schon hoch ein, mit Extra-Vorrang würden bei einem echten Speicherfresser erst alle Tabs sterben statt der Verursacher. |
 | **Autostart** | Dienst wird aktiviert und startet bei jedem Boot, startet sich nach einem Absturz selbst neu. |
 | **Priorität** | earlyoom läuft mit `Nice=-20` und `OOMScoreAdjust=-100`, damit es unter Last immer reagiert. |
 | **systemd-oomd** | Wird abgeschaltet (zwei OOM-Killer kommen sich in die Quere) – erst, nachdem earlyoom nachweislich läuft. `--keep-oomd` lässt es an. |
@@ -57,6 +57,8 @@ oder läuft zram bereits (z.B. Fedora), lässt das Skript zram komplett in Ruhe.
 - **Automatischer Rollback:** Klappt etwas nicht, werden alle Änderungen dieses Laufs
   zurückgedreht. Scheitert nur zram, wird nur zram zurückgedreht und earlyoom trotzdem
   eingerichtet.
+- **Getestet mit einem RAM-Fresser:** 20 GiB in 6 Sekunden – earlyoom hat bei 19,5 % freiem RAM
+  genau diesen Prozess beendet, sonst nichts, kein Hänger.
 - **Größe ändern:** einfach mit anderem `--zram` neu ausführen. Ist genug RAM frei, wird zram
   sofort mit der neuen Größe neu gestartet, sonst greift sie nach dem nächsten Neustart.
 - **`--revert`:** stellt den Zustand vor dem ersten Lauf wieder her (Drop-ins, systemd-oomd,

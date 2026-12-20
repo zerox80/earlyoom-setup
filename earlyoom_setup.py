@@ -66,11 +66,11 @@ ZSWAP_PARAM = "/sys/module/zswap/parameters/enabled"
 ZSWAP_TMPFILES = "/etc/tmpfiles.d/earlyoom-setup-zswap.conf"
 
 # earlyoom vergleicht die Regex mit /proc/<pid>/comm – das ist auf 15 Zeichen
-# gekürzt, deshalb z.B. "Isolated Web Co" (Firefox-Tabs) oder "gnome-session-b".
-DEFAULT_PREFER = (
-    "^(Isolated Web Co|Web Content|WebExtensions|chrome|chromium|chromium-browse"
-    "|cc1|cc1plus|cc1obj|rustc|lto1|ld|ld.bfd|ld.gold|ld.lld|ld.mold)$"
-)
+# gekürzt, deshalb z.B. "gnome-session-b".
+# Browser-Tabs stehen absichtlich NICHT drin: Chrome stuft Hintergrund-Tabs selbst schon
+# hoch ein (oom_score_adj bis 1000). Mit Extra-Vorrang hat earlyoom bei einem echten
+# Speicherfresser erst alle Tabs abgeschossen (je ~80 MiB) statt den Verursacher.
+DEFAULT_PREFER = "^(cc1|cc1plus|cc1obj|rustc|lto1|ld|ld.bfd|ld.gold|ld.lld|ld.mold)$"
 DEFAULT_AVOID = (
     "^(init|systemd|systemd-journal|systemd-logind|systemd-udevd|dbus-daemon|dbus-broker"
     "|dbus-broker-lau|polkitd|NetworkManager|sshd|gdm|gdm-wayland-ses|gdm-x-session"
@@ -270,13 +270,21 @@ def install_earlyoom(init: str) -> str:
     return binary
 
 
-def compute_thresholds(a: argparse.Namespace, mem_total: int) -> dict[str, float]:
+def compute_thresholds(a: argparse.Namespace, mem_total: int, zram_only: bool) -> dict[str, float]:
     term = float(a.buffer)
     if a.cap_gib:
         term = min(term, a.cap_gib * GIB / mem_total * 100)
     kill = float(a.kill) if a.kill is not None else term / 2
-    sterm = float(a.swap) if a.swap is not None else float(a.buffer)
-    skill = sterm / 2
+    if a.swap is not None:
+        sterm, skill = float(a.swap), float(a.swap) / 2
+    elif zram_only:
+        # zram liegt selbst im RAM. "RAM knapp UND zram fast voll" heißt: der RAM ist längst
+        # bei 0 und alles friert ein, bevor earlyoom eingreift. Darum zählt hier nur der RAM
+        # (Swap-Bedingung 100 % = immer erfüllt); was zram belegt, steckt schon in MemAvailable.
+        sterm, skill = 100.0, 100.0
+    else:
+        sterm = float(a.buffer)
+        skill = sterm / 2
     if not 0 < kill < term:
         raise SetupError(f"--kill ({fmt_pct(kill)} %) muss kleiner als der Puffer ({fmt_pct(term)} %) sein.")
     return {k: round(v, 2) for k, v in dict(term=term, kill=kill, sterm=sterm, skill=skill).items()}
@@ -907,7 +915,10 @@ def print_plan(binary, version, mem, th, args, init, zram) -> None:
     print(f"  Verfügbarer RAM unter {fmt_pct(th['kill']):>5} % ({fmt_size(total * th['kill'] / 100)})"
           f"  → SIGKILL: falls er nicht reagiert, wird er hart beendet")
     swap_after = swap + (zram["size"] if zram["mode"] == "setup" else 0)
-    if swap_after:
+    if swap_after and th["sterm"] >= 100:
+        print("  Swap ist nur zram → zählt nicht extra: zram liegt selbst im RAM, deshalb schaut")
+        print("  earlyoom nur auf den echten freien RAM (sonst wäre der RAM schon voll, bevor es eingreift).")
+    elif swap_after:
         print(f"  … jeweils nur, wenn gleichzeitig der freie Swap unter {fmt_pct(th['sterm'])} % "
               f"({fmt_size(swap_after * th['sterm'] / 100)}) bzw. {fmt_pct(th['skill'])} % liegt.")
     else:
@@ -947,7 +958,8 @@ def cmd_setup(a: argparse.Namespace) -> int:
         modprobe_zram()  # nur damit sich ablesen lässt, welche Algorithmen der Kernel kann
     zram = {"mode": zmode, "reason": zreason, "pct": a.zram, "size": zram_size(mem["MemTotal"], a.zram),
             "alg": pick_algorithm()}
-    th = compute_thresholds(a, mem["MemTotal"])
+    zram_only = (zmode in ("setup", "ours") or bool(zram_swaps())) and not disk_swap_active()
+    th = compute_thresholds(a, mem["MemTotal"], zram_only)
     args = build_args(th, a, init)
     print_plan(binary, version, mem, th, args, init, zram)
 
@@ -1097,7 +1109,9 @@ def cmd_status() -> int:
             print(f"  Eingriff unter {fmt_size(limit)} verfügbar – gerade verfügbar: "
                   f"{fmt_size(mem['MemAvailable'])} (noch {fmt_size(max(0, mem['MemAvailable'] - limit))} Luft)")
         s = opt_value(argv, "-s")
-        if s and mem["SwapTotal"]:
+        if s and mem["SwapTotal"] and float(s.split(",")[0]) >= 100:
+            print("  Swap (zram) zählt nicht extra – entscheidend ist nur der echte freie RAM.")
+        elif s and mem["SwapTotal"]:
             print(f"  … und erst, wenn auch der Swap unter {fmt_size(mem['SwapTotal'] * float(s.split(',')[0]) / 100)}"
                   f" frei hat – gerade frei: {fmt_size(mem['SwapFree'])} von {fmt_size(mem['SwapTotal'])}")
     if init == "systemd" and oomd_installed():
@@ -1143,11 +1157,11 @@ def main() -> int:
     p.add_argument("--kill", type=pct, metavar="PROZENT",
                    help="ab hier SIGKILL statt SIGTERM (Standard: halber Puffer)")
     p.add_argument("--swap", type=pct, metavar="PROZENT",
-                   help="Swap-Schwelle in %% freiem Swap (Standard: wie --buffer)")
+                   help="Swap-Schwelle in %% freiem Swap (Standard: wie --buffer; ist nur zram da, zählt Swap nicht)")
     p.add_argument("--cap-gib", type=float, metavar="GIB",
                    help="Puffer höchstens so viele GiB (nützlich bei sehr viel RAM)")
     p.add_argument("--prefer", default=DEFAULT_PREFER, metavar="REGEX",
-                   help="diese Prozesse zuerst beenden (Standard: Browser-Tabs, Compiler)")
+                   help="diese Prozesse zuerst beenden (Standard: Compiler wie cc1plus, rustc, ld)")
     p.add_argument("--avoid", default=DEFAULT_AVOID, metavar="REGEX",
                    help="diese Prozesse möglichst verschonen (Standard: Desktop/System)")
     p.add_argument("--no-prefer", action="store_true", help="keine bevorzugten Prozesse")
